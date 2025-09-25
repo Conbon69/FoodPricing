@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Price Tracker</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body class="bg-gray-50 text-gray-900">
+  <header class="bg-white shadow">
+    <div class="max-w-6xl mx-auto px-4 py-4 flex items-center justify-between">
+      <h1 class="text-xl font-semibold">Price Tracker</h1>
+      <nav class="space-x-4">
+        <a href="#upload" class="text-sm text-gray-600 hover:text-gray-900">Upload</a>
+        <a href="#list" class="text-sm text-gray-600 hover:text-gray-900">Line Items</a>
+        <a href="#benchmarks" class="text-sm text-gray-600 hover:text-gray-900">Benchmarks</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="max-w-6xl mx-auto p-4 space-y-8">
+    <!-- Upload Section -->
+    <section id="upload" class="bg-white rounded-lg shadow p-4">
+      <h2 class="text-lg font-medium mb-2">Import Invoice CSV</h2>
+      <p class="text-sm text-gray-600 mb-4">CSV must include headers: supplier, product_name, cost, date (YYYY-MM-DD), invoice_id</p>
+      <div class="flex items-center space-x-2">
+        <input id="csvFile" type="file" accept=".csv,text/csv" class="border rounded p-2" />
+        <button id="uploadBtn" class="bg-blue-600 text-white px-3 py-2 rounded hover:bg-blue-700">Upload</button>
+      </div>
+      <div id="uploadResult" class="mt-3 text-sm"></div>
+    </section>
+
+    <!-- Benchmark Section -->
+    <section id="benchmarks" class="bg-white rounded-lg shadow p-4">
+      <h2 class="text-lg font-medium mb-2">Benchmarks</h2>
+      <div class="mb-1 text-sm text-gray-600">Search by keywords; suggestions update as you type.</div>
+      <div class="mb-4 relative">
+        <div class="flex items-center space-x-2">
+          <input id="productInput" type="text" placeholder="e.g. tomatoes 5lb" class="border rounded p-2 flex-1" autocomplete="off" />
+          <button id="benchBtn" class="bg-indigo-600 text-white px-3 py-2 rounded hover:bg-indigo-700">Check</button>
+        </div>
+        <div id="suggestions" class="absolute left-0 right-0 mt-1 bg-white border rounded shadow z-10 hidden max-h-60 overflow-auto"></div>
+      </div>
+      <div id="benchOutput" class="text-sm text-gray-700"></div>
+      <div class="mt-4">
+        <canvas id="benchChart" height="100"></canvas>
+      </div>
+    </section>
+
+    <!-- List Section -->
+    <section id="list" class="bg-white rounded-lg shadow p-4">
+      <div class="flex items-center justify-between mb-2">
+        <h2 class="text-lg font-medium">Line Items</h2>
+        <button id="refreshList" class="text-sm bg-gray-800 text-white px-2 py-1 rounded">Refresh</button>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="min-w-full text-sm">
+          <thead>
+            <tr class="text-left bg-gray-100">
+              <th class="p-2">ID</th>
+              <th class="p-2">Date</th>
+              <th class="p-2">Supplier</th>
+              <th class="p-2">Product</th>
+              <th class="p-2">Cost</th>
+              <th class="p-2">Invoice</th>
+            </tr>
+          </thead>
+          <tbody id="itemsBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const apiBase = location.origin.replace(/\/$/, '');
+
+    const $ = (id) => document.getElementById(id);
+    const csvFile = $("csvFile");
+    const uploadBtn = $("uploadBtn");
+    const uploadResult = $("uploadResult");
+    const refreshList = $("refreshList");
+    const itemsBody = $("itemsBody");
+    const productInput = $("productInput");
+    const suggestions = $("suggestions");
+    const benchBtn = $("benchBtn");
+    const benchOutput = $("benchOutput");
+    let benchChart;
+
+    uploadBtn.addEventListener("click", async () => {
+      const file = csvFile.files[0];
+      if (!file) {
+        uploadResult.textContent = "Please choose a CSV file first.";
+        uploadResult.className = "mt-3 text-sm text-red-600";
+        return;
+      }
+      try {
+        const text = await file.text();
+        const res = await fetch(apiBase + "/invoices", {
+          method: "POST",
+          headers: { "Content-Type": "text/csv" },
+          body: text,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && (data.inserted === undefined || data.failed === 0)) {
+          uploadResult.textContent = "Upload successful.";
+          uploadResult.className = "mt-3 text-sm text-green-700";
+        } else if (res.ok && data.inserted > 0 && data.failed > 0) {
+          // Still show success for partials without details per request
+          uploadResult.textContent = "Upload completed with some rows skipped.";
+          uploadResult.className = "mt-3 text-sm text-yellow-700";
+        } else {
+          uploadResult.textContent = (data && data.error) ? `Upload failed: ${data.error}` : "Upload failed.";
+          uploadResult.className = "mt-3 text-sm text-red-700";
+        }
+        await loadItems();
+      } catch (e) {
+        uploadResult.textContent = "Upload failed: " + e.message;
+        uploadResult.className = "mt-3 text-sm text-red-700";
+      }
+    });
+
+    let productNames = [];
+    function normalize(str) {
+      return String(str || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    }
+    function matches(name, query) {
+      const n = normalize(name);
+      const terms = normalize(query).split(/\s+/).filter(Boolean);
+      return terms.every(t => n.includes(t));
+    }
+
+    function renderSuggestions(query) {
+      const q = normalize(query);
+      if (!q) { suggestions.classList.add('hidden'); suggestions.innerHTML = ''; return; }
+      const items = productNames.filter(p => matches(p, q)).slice(0, 8);
+      if (items.length === 0) { suggestions.classList.add('hidden'); suggestions.innerHTML = ''; return; }
+      suggestions.innerHTML = items.map(p => `<div class="px-3 py-2 hover:bg-gray-100 cursor-pointer">${p}</div>`).join('');
+      suggestions.classList.remove('hidden');
+      Array.from(suggestions.children).forEach(el => {
+        el.addEventListener('click', () => {
+          productInput.value = el.textContent;
+          suggestions.classList.add('hidden');
+          benchBtn.click();
+        });
+      });
+    }
+
+    productInput.addEventListener('input', () => renderSuggestions(productInput.value));
+    productInput.addEventListener('focus', () => renderSuggestions(productInput.value));
+    document.addEventListener('click', (e) => {
+      if (!suggestions.contains(e.target) && e.target !== productInput) {
+        suggestions.classList.add('hidden');
+      }
+    });
+
+    async function loadItems() {
+      itemsBody.innerHTML = "";
+      try {
+        const res = await fetch(apiBase + "/line-items");
+        const rows = await res.json();
+        if (!Array.isArray(rows) || rows.length === 0) {
+          itemsBody.innerHTML = '<tr><td colspan="6" class="p-2 text-gray-500">No items</td></tr>';
+          productNames = [];
+          return;
+        }
+        // Build product name suggestions
+        const set = new Set();
+        for (const r of rows) if (r.product_name) set.add(r.product_name);
+        productNames = Array.from(set).sort();
+        for (const r of rows) {
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td class="p-2">${r.id}</td>
+            <td class="p-2">${r.date}</td>
+            <td class="p-2">${r.supplier}</td>
+            <td class="p-2">${r.product_name}</td>
+            <td class="p-2">$${Number(r.cost).toFixed(2)}</td>
+            <td class="p-2">${r.invoice_id}</td>
+          `;
+          itemsBody.appendChild(tr);
+        }
+      } catch (e) {
+        itemsBody.innerHTML = '<tr><td colspan="6" class="p-2 text-red-600">Failed to load items</td></tr>';
+      }
+    }
+
+    refreshList.addEventListener("click", loadItems);
+    window.addEventListener("load", loadItems);
+
+    benchBtn.addEventListener("click", async () => {
+      const product = productInput.value.trim();
+      if (!product) {
+        benchOutput.textContent = "Enter a product name.";
+        return;
+      }
+      try {
+        const res = await fetch(apiBase + "/benchmarks/" + encodeURIComponent(product));
+        const data = await res.json();
+        if (!res.ok) {
+          benchOutput.textContent = (data && data.error) ? data.error : "Not found";
+          if (benchChart) benchChart.destroy();
+          return;
+        }
+        benchOutput.innerHTML = `
+          <div class="grid grid-cols-2 gap-2">
+            <div><span class="text-gray-500">Average:</span> $${Number(data.average_cost).toFixed(2)}</div>
+            <div><span class="text-gray-500">Recent:</span> $${Number(data.recent_cost).toFixed(2)}</div>
+            <div><span class="text-gray-500">20% Threshold:</span> $${Number(data.threshold_20pct).toFixed(2)}</div>
+            <div><span class="text-gray-500">Spike?</span> ${data.is_spike ? '<span class="text-red-600 font-semibold">YES</span>' : '<span class="text-green-600">No</span>'}</div>
+          </div>
+        `;
+
+        const labels = (data.history || []).map(h => h.date);
+        const costs = (data.history || []).map(h => Number(h.cost));
+        const avg = Number(data.average_cost);
+        const avgLine = labels.map(() => avg);
+        const threshold = Number(data.threshold_20pct);
+        const thrLine = labels.map(() => threshold);
+
+        const ctx = document.getElementById("benchChart").getContext("2d");
+        if (benchChart) benchChart.destroy();
+        benchChart = new Chart(ctx, {
+          type: "line",
+          data: {
+            labels,
+            datasets: [
+              { label: "Cost", data: costs, borderColor: "#2563eb", backgroundColor: "#93c5fd55" },
+              { label: "Average", data: avgLine, borderColor: "#16a34a", borderDash: [6, 6], pointRadius: 0 },
+              { label: "+20% Threshold", data: thrLine, borderColor: "#dc2626", borderDash: [4, 4], pointRadius: 0 },
+            ]
+          },
+          options: {
+            responsive: true,
+            plugins: { legend: { position: "bottom" } },
+            scales: { y: { beginAtZero: false } }
+          }
+        });
+      } catch (e) {
+        benchOutput.textContent = "Failed to fetch benchmark.";
+        if (benchChart) benchChart.destroy();
+      }
+    });
+  </script>
+</body>
+</html>
+
+
